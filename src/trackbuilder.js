@@ -16,9 +16,29 @@ const tileDefinitions = {
     exit: new THREE.Vector3(0.25, 0, Math.sqrt(3) / 4),
     turn: -Math.PI / 3,
   },
+  gentleRight: {
+    entry: new THREE.Vector3(-0.5, 0, 0),
+    exit: new THREE.Vector3(0.25, 0, Math.sqrt(3) / 4),
+    turn: -Math.PI / 3, model: 'gentle', radius: Math.sqrt(3) / 2,
+  },
+  gentleLeft: {
+    entry: new THREE.Vector3(-0.5, 0, 0),
+    exit: new THREE.Vector3(0.25, 0, -Math.sqrt(3) / 4),
+    turn: Math.PI / 3, model: 'gentle', mirror: true, radius: Math.sqrt(3) / 2,
+  },
+  sharpRight: {
+    entry: new THREE.Vector3(-0.5, 0, 0),
+    exit: new THREE.Vector3(-0.25, 0, Math.sqrt(3) / 4),
+    turn: -Math.PI * 2 / 3, model: 'sharp', radius: Math.sqrt(3) / 6,
+  },
+  sharpLeft: {
+    entry: new THREE.Vector3(-0.5, 0, 0),
+    exit: new THREE.Vector3(-0.25, 0, -Math.sqrt(3) / 4),
+    turn: Math.PI * 2 / 3, model: 'sharp', mirror: true, radius: Math.sqrt(3) / 6,
+  },
 };
 
-function addScenery(group, bounds) {
+function addScenery(group, bounds, isOnRoad) {
   const center = bounds.getCenter(new THREE.Vector3());
   const size = bounds.getSize(new THREE.Vector3());
 
@@ -59,6 +79,13 @@ function addScenery(group, bounds) {
         center.z + Math.sin(angle) * ring.radius,
       );
 
+      // Keep decorative trees clear of the concave circuit and its edges.
+      const clearance = 0.4;
+      if ([[0, 0], [clearance, 0], [-clearance, 0], [0, clearance], [0, -clearance]]
+        .some(([x, z]) => isOnRoad(new THREE.Vector3(tree.position.x + x, 0, tree.position.z + z)))) {
+        continue;
+      }
+
       const trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
       trunk.position.y = 0.09;
 
@@ -84,6 +111,7 @@ export function buildCircuit(models, definition) {
   group.name = definition.name;
 
   const roadMeshes = [];
+  const centerline = [];
   const cursor = new THREE.Vector3();
   const rotatedEntry = new THREE.Vector3();
 
@@ -91,7 +119,7 @@ export function buildCircuit(models, definition) {
 
   for (const type of definition.segments) {
     const tileDefinition = tileDefinitions[type];
-    const model = models[type];
+    const model = models[tileDefinition?.model ?? type];
 
     if (!tileDefinition || !model) {
       throw new Error(`Unknown or unloaded track tile: ${type}`);
@@ -106,10 +134,32 @@ export function buildCircuit(models, definition) {
       .applyAxisAngle(UP, heading);
 
     placement.position.copy(cursor).sub(rotatedEntry);
-    placement.add(model.clone(true));
+    const visual = new THREE.Group();
+    if (tileDefinition.mirror) visual.scale.z = -1;
+    visual.add(model.clone(true));
+    placement.add(visual);
 
     group.add(placement);
     placement.updateMatrixWorld(true);
+
+    // Track reference samples support geometry checks and later checkpoints.
+    const rightTurn = tileDefinition.turn < 0 ? 1 : -1;
+    const radius = tileDefinition.radius ?? Math.sqrt(3) / 2;
+    const arc = Math.abs(tileDefinition.turn);
+    for (let sample = 0; sample <= 24; sample++) {
+      const t = sample / 24;
+      const local = arc === 0
+        ? new THREE.Vector3(-0.5 + t, 0, 0)
+        : new THREE.Vector3(
+          -0.5 + Math.sin(arc * t) * radius,
+          0, rightTurn * radius * (1 - Math.cos(arc * t)),
+        );
+      centerline.push({
+        position: placement.localToWorld(local).multiplyScalar(scale),
+        heading: heading + tileDefinition.turn * t,
+        curvature: arc === 0 ? 0 : -rightTurn / (radius * scale),
+      });
+    }
 
     placement.traverse((object) => {
       if (!object.isMesh) return;
@@ -140,9 +190,6 @@ export function buildCircuit(models, definition) {
   if (roadMeshes.length === 0) {
     throw new Error('No asphalt meshes were found.');
   }
-
-  const bounds = new THREE.Box3().setFromObject(group);
-  addScenery(group, bounds);
 
   group.scale.setScalar(scale);
   group.updateMatrixWorld(true);
@@ -192,9 +239,19 @@ export function buildCircuit(models, definition) {
     return false;
   }
 
+  const bounds = new THREE.Box3().setFromObject(group);
+  const scenery = new THREE.Group();
+  addScenery(scenery, bounds, isOnRoad);
+  // Scenery was generated in world coordinates; place it under the scaled root.
+  scenery.scale.setScalar(1 / scale);
+  group.add(scenery);
+  group.updateMatrixWorld(true);
+
   return {
     group,
     isOnRoad,
+    centerline,
+    bounds,
     spawn: {
       ...definition.spawn,
       x: definition.spawn.x * scale,

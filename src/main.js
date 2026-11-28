@@ -74,8 +74,7 @@ function addGround() {
 }
 
 function updateHUD() {
-  //an arcade display scale: one scene unit represents 20 metres
-  const speedKmh = Math.round(Math.abs(driver.state.speed) * 20 * 3.6);
+  const speedKmh = Math.round(driver.state.speedKmh);
   const direction = driver.state.speed < -0.01 ? 'REVERSE' : 'DRIVE';
   const offRoadPercent = Math.round((1 - driver.state.roadCoverage) * 100);
   const surface = offRoadPercent === 0
@@ -83,10 +82,13 @@ function updateHUD() {
     : `TIRES OFF ROAD: ${offRoadPercent}%`;
 
   status.textContent = [
+    practiceCircuit.name,
     `${speedKmh} km/h · ${direction} · ${surface}`,
     `Camera: ${cameraController.mode}`,
+    `Throttle ${Math.round(driver.state.throttle * 100)}% · Brake ${Math.round(driver.state.brake * 100)}% · ${driver.state.wheels.some((wheel) => wheel.sliding) ? 'SLIDING' : 'GRIPPING'}`,
     'W/↑ accelerate · S/↓ brake/reverse · A/D or ←/→ steer',
     'Lift W/↑ to ease throttle · Space brake · R reset · C change camera',
+    'Gamepad: left stick steer · RT throttle · LT brake · Start reset',
   ].join('\n');
 
   status.style.whiteSpace = 'pre-line';
@@ -94,9 +96,10 @@ function updateHUD() {
 
 async function start() {
   try {
-    const [straightModel, gentleModel, carModel] = await Promise.all([
+    const [straightModel, gentleModel, sharpModel, carModel] = await Promise.all([
       loadModel(modelUrls.straight),
       loadModel(modelUrls.gentle),
+      loadModel(modelUrls.sharp),
       loadModel(modelUrls.car),
     ]);
 
@@ -104,6 +107,7 @@ async function start() {
       {
         straight: straightModel,
         gentle: gentleModel,
+        sharp: sharpModel,
       },
       practiceCircuit,
     );
