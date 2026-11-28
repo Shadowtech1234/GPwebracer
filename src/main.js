@@ -2,6 +2,7 @@ import './style.css';
 import * as THREE from 'three';
 import { createScene } from './scene.js';
 import { loadModel, modelUrls } from './assets.js';
+import { buildStraightTrack } from './trackbuilder.js';
 
 const { scene, camera, renderer, controls } = createScene();
 const status = document.querySelector('#status');
@@ -17,7 +18,14 @@ async function start() {
       loadModel(modelUrls.straight),
       loadModel(modelUrls.car),
     ]);
-    scene.add(tile);
+    //scene.add(tile); this was temp, delete later
+    const track = buildStraightTrack(tile, 5);
+    scene.add(track);
+
+    //move back so the longer road actually fits the view
+    camera.position.set(3.5, 3, 4);
+    controls.target.set(0, 0, 0);
+    controls.update();
 
     //keep the imported hierarchy intact; adjust its orientation in a wrapper.
     const car = new THREE.Group();
@@ -35,7 +43,7 @@ async function start() {
     const center = bounds.getCenter(new THREE.Vector3());
     car.position.set(-center.x, -bounds.min.y + 0.003, -center.z);
     scene.add(car);
-    status.textContent = 'Drag to orbit · Scroll to zoom · Right-drag to pan';
+    status.textContent = '5-tile practice straight · Drag to orbit · Scroll to zoom';
   } catch (error) {
     console.error('Model loading failed:', error);
     status.textContent = 'Could not load a model. Check the browser console for details.';
@@ -43,3 +51,4 @@ async function start() {
 }
 
 start();
+
