@@ -3,7 +3,8 @@ import * as THREE from 'three';
 
 import { createScene } from './scene.js';
 import { loadModel, modelUrls } from './assets.js';
-import { buildStraightTrack } from './trackbuilder.js';
+import { buildCircuit } from './trackbuilder.js';
+import { practiceCircuit } from './data/tracks.js';
 import { createCarController } from './carPhysics.js';
 import { createCameraController } from './cameraController.js';
 
@@ -76,13 +77,16 @@ function updateHUD() {
   //an arcade display scale: one scene unit represents 20 metres
   const speedKmh = Math.round(Math.abs(driver.state.speed) * 20 * 3.6);
   const direction = driver.state.speed < -0.01 ? 'REVERSE' : 'DRIVE';
-  const surface = driver.state.onRoad ? 'ON ROAD' : 'OFF ROAD — SLOW';
+  const offRoadPercent = Math.round((1 - driver.state.roadCoverage) * 100);
+  const surface = offRoadPercent === 0
+    ? 'ON ROAD'
+    : `TIRES OFF ROAD: ${offRoadPercent}%`;
 
   status.textContent = [
     `${speedKmh} km/h · ${direction} · ${surface}`,
     `Camera: ${cameraController.mode}`,
     'W/↑ accelerate · S/↓ brake/reverse · A/D or ←/→ steer',
-    'Space brake · R reset · C change camera',
+    'Lift W/↑ to ease throttle · Space brake · R reset · C change camera',
   ].join('\n');
 
   status.style.whiteSpace = 'pre-line';
@@ -90,40 +94,48 @@ function updateHUD() {
 
 async function start() {
   try {
-    const [tileModel, carModel] = await Promise.all([
+    const [straightModel, gentleModel, carModel] = await Promise.all([
       loadModel(modelUrls.straight),
+      loadModel(modelUrls.gentle),
       loadModel(modelUrls.car),
     ]);
 
-    //a longer road gives us space to accelerate and brake
-    const tileCount = 15;
-    const track = buildStraightTrack(tileModel, tileCount);
-    scene.add(track);
+    const circuit = buildCircuit(
+      {
+        straight: straightModel,
+        gentle: gentleModel,
+      },
+      practiceCircuit,
+    );
 
-    const trackBounds = new THREE.Box3().setFromObject(track);
-
-    //for this straight road test, the road is a rectangle
-    //later, each circuit will supply its own road detection
-    function isOnRoad(position) {
-      return (
-        position.x >= trackBounds.min.x &&
-        position.x <= trackBounds.max.x &&
-        Math.abs(position.z) <= 0.1875
-      );
-    }
-
+    scene.add(circuit.group);
     addGround();
 
     const car = prepareCar(carModel);
     scene.add(car);
 
-    driver = createCarController(car, isOnRoad);
-    cameraController = createCameraController(camera, controls, car);
+    const carSize = new THREE.Box3()
+      .setFromObject(car)
+      .getSize(new THREE.Vector3());
+
+    driver = createCarController(
+      car,
+      circuit.isOnRoad,
+      circuit.spawn,
+      { length: carSize.x, width: carSize.z },
+    );
+
+    cameraController = createCameraController(
+      camera,
+      controls,
+      car,
+    );
 
     cameraController.update(0, true);
     updateHUD();
   } catch (error) {
     console.error('Startup failed:', error);
+
     status.textContent =
       'Could not start the game. Check the browser console for details.';
   }

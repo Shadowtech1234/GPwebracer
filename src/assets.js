@@ -4,6 +4,7 @@ const loader = new GLTFLoader();
 
 export const modelUrls = {
   straight: new URL('./models/tiles/Track_Flat_Straight.glb', import.meta.url).href,
+  gentle: new URL('./models/tiles/Track_Flat_Curve_Gentle.glb', import.meta.url).href,
   car: new URL('./models/f1-car-low-poly.glb', import.meta.url).href,
 };
 

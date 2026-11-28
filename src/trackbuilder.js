@@ -1,29 +1,204 @@
 import * as THREE from 'three';
 
-export function buildStraightTrack (tileModel, tileCount = 5) {
-    const track = new THREE.Group();
-    track.name = 'Practice straight';
+const UP = new THREE.Vector3(0, 1, 0);
 
-    //masure tile along X, the direction its road runs
-    const bounds = new THREE.Box3().setFromObject(tileModel);
-    const tileLength = bounds.max.x - bounds.min.x;
+//coordinates measured from the supplied GLB models
+//both tiles enter from their left edge, traveling along +X
+const tileDefinitions = {
+  straight: {
+    entry: new THREE.Vector3(-0.5, 0, 0),
+    exit: new THREE.Vector3(0.5, 0, 0),
+    turn: 0,
+  },
 
-    for (let index = 0; index < tileCount; index++) {
-        //each copy has its own positiona nd roation
-        const tile = tileModel.clone(true);
+  gentle: {
+    entry: new THREE.Vector3(-0.5, 0, 0),
+    exit: new THREE.Vector3(0.25, 0, Math.sqrt(3) / 4),
+    turn: -Math.PI / 3,
+  },
+};
 
+function addScenery(group, bounds) {
+  const center = bounds.getCenter(new THREE.Vector3());
+  const size = bounds.getSize(new THREE.Vector3());
 
-        //center the complete road around the world origion
-        const offset = index - (tileCount - 1) / 2;
+  //shared geometry and materials keep these trees inexpensive
+  const trunkGeometry = new THREE.CylinderGeometry(
+    0.025, 0.035, 0.18, 5,
+  );
 
-        //wrapper preserves any transfoerms indside the imported model
-        const placement = new THREE.Group();
-        placement.position.x = offset * tileLength;
-        placement.add(tile);
-        track.add(placement);
+  const leavesGeometry = new THREE.ConeGeometry(0.18, 0.5, 6);
 
+  const trunkMaterial = new THREE.MeshStandardMaterial({
+    color: 0x725039,
+    roughness: 1,
+  });
+
+  const leavesMaterial = new THREE.MeshStandardMaterial({
+    color: 0x28633d,
+    roughness: 1,
+    flatShading: true,
+  });
+
+  const outerRadius = Math.hypot(size.x, size.z) / 2 + 0.8;
+
+  const rings = [
+    { radius: 1.4, count: 10 },
+    { radius: outerRadius, count: 18 },
+  ];
+
+  for (const ring of rings) {
+    for (let index = 0; index < ring.count; index++) {
+      const angle = (index / ring.count) * Math.PI * 2;
+
+      const tree = new THREE.Group();
+
+      tree.position.set(
+        center.x + Math.cos(angle) * ring.radius,
+        0,
+        center.z + Math.sin(angle) * ring.radius,
+      );
+
+      const trunk = new THREE.Mesh(trunkGeometry, trunkMaterial);
+      trunk.position.y = 0.09;
+
+      const leaves = new THREE.Mesh(leavesGeometry, leavesMaterial);
+      leaves.position.y = 0.4;
+
+      tree.add(trunk, leaves);
+      tree.scale.setScalar(0.8 + (index % 4) * 0.15);
+      tree.rotation.y = angle;
+
+      group.add(tree);
+    }
+  }
+}
+
+export function buildCircuit(models, definition) {
+  const scale = definition.scale ?? 1;
+  if (!Number.isFinite(scale) || scale <= 0) {
+    throw new Error('Circuit scale must be a positive number.');
+  }
+
+  const group = new THREE.Group();
+  group.name = definition.name;
+
+  const roadMeshes = [];
+  const cursor = new THREE.Vector3();
+  const rotatedEntry = new THREE.Vector3();
+
+  let heading = 0;
+
+  for (const type of definition.segments) {
+    const tileDefinition = tileDefinitions[type];
+    const model = models[type];
+
+    if (!tileDefinition || !model) {
+      throw new Error(`Unknown or unloaded track tile: ${type}`);
     }
 
-    return track;
+    const placement = new THREE.Group();
+    placement.rotation.y = heading;
 
+    //move this tile so its rotated entry meets the previous exit
+    rotatedEntry
+      .copy(tileDefinition.entry)
+      .applyAxisAngle(UP, heading);
+
+    placement.position.copy(cursor).sub(rotatedEntry);
+    placement.add(model.clone(true));
+
+    group.add(placement);
+    placement.updateMatrixWorld(true);
+
+    placement.traverse((object) => {
+      if (!object.isMesh) return;
+
+      const materials = Array.isArray(object.material)
+        ? object.material
+        : [object.material];
+
+      //"Asphault" is the spelling used inside these GLB assets idk why
+      if (materials.some((material) => material.name === 'Asphault')) {
+        roadMeshes.push(object);
+      }
+    });
+
+    //convert the local exit into the next world space connection
+    cursor.copy(placement.localToWorld(tileDefinition.exit.clone()));
+    heading += tileDefinition.turn;
+  }
+
+  const headingError = Math.abs(
+    Math.atan2(Math.sin(heading), Math.cos(heading)),
+  );
+
+  if (cursor.length() > 0.0001 || headingError > 0.0001) {
+    throw new Error('Circuit does not close. Check its tile sequence.');
+  }
+
+  if (roadMeshes.length === 0) {
+    throw new Error('No asphalt meshes were found.');
+  }
+
+  const bounds = new THREE.Box3().setFromObject(group);
+  addScenery(group, bounds);
+
+  group.scale.setScalar(scale);
+  group.updateMatrixWorld(true);
+
+  //reject distant road sections before doing triangle raycasts.
+  const roadSections = roadMeshes.map((mesh) => ({
+    mesh,
+    bounds: new THREE.Box3().setFromObject(mesh),
+  }));
+  const candidates = [];
+
+  const raycaster = new THREE.Raycaster();
+  raycaster.ray.direction.set(0, -1, 0);
+  raycaster.far = 2;
+
+  const hits = [];
+
+  function isOnRoad(position) {
+    //cast downward onto asphalt only, grass and trees do not count
+    raycaster.ray.origin.set(position.x, 1, position.z);
+
+    hits.length = 0;
+    candidates.length = 0;
+    for (const section of roadSections) {
+      const { min, max } = section.bounds;
+      if (
+        position.x >= min.x - 0.00001 &&
+        position.x <= max.x + 0.00001 &&
+        position.z >= min.z - 0.00001 &&
+        position.z <= max.z + 0.00001
+      ) {
+        candidates.push(section.mesh);
+      }
+    }
+    raycaster.intersectObjects(candidates, false, hits);
+
+    if (hits.length > 0) return true;
+
+    //imported triangle edges can leave numerical cracks exactly at a seam
+    //a microscopic tolerance prevents a tire flickering onto grass there
+    if (candidates.length === 0) return false;
+    for (const [x, z] of [[0.000001, 0], [-0.000001, 0], [0, 0.000001], [0, -0.000001]]) {
+      raycaster.ray.origin.set(position.x + x, 1, position.z + z);
+      raycaster.intersectObjects(candidates, false, hits);
+      if (hits.length > 0) return true;
+    }
+    return false;
+  }
+
+  return {
+    group,
+    isOnRoad,
+    spawn: {
+      ...definition.spawn,
+      x: definition.spawn.x * scale,
+      z: definition.spawn.z * scale,
+    },
+  };
 }

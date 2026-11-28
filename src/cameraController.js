@@ -32,16 +32,16 @@ export function createCameraController(camera, controls, car) {
 
         //position behind and above the car.
         desiredPosition.set(
-            car.position.x - Math.cos(heading) * 1.2,
-            car.position.y + 0.75,
-            car.position.z + Math.sin(heading) * 1.2,
+            car.position.x - Math.cos(heading) * 1.8,
+            car.position.y + 1.1,
+            car.position.z + Math.sin(heading) * 1.8,
         );
 
         //look slighty ahead of the car
         lookTarget.set(
-            car.position.x + Math.cos(heading) * 0.45,
+            car.position.x + Math.cos(heading) * 1,
             car.position.y + 0.08,
-            car.position.z - Math.sin(heading) * 0.45,
+            car.position.z - Math.sin(heading) * 1,
         );
 
         const blend = snap ? 1 : 1 - Math.exp(-7 * dt);
