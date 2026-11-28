@@ -46,3 +46,10 @@ export const practiceCircuit = {
   }),
   spawn: { x: 0.5, z: 0, heading: 0 },
 };
+
+export const sweeperCircuit = {
+  name: 'Meadow Sweepers',
+  straightLength: 24,
+  radius: 11,
+  roadWidth: 1.35,
+};

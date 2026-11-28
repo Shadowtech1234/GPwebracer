@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { buildCircuit } from '../src/trackbuilder.js';
-import { practiceCircuit } from '../src/data/tracks.js';
+import { buildCircuit, buildSweeperCircuit } from '../src/trackbuilder.js';
+import { practiceCircuit, sweeperCircuit } from '../src/data/tracks.js';
 import {
   clamp, createVehicleConfig, createVehicleState, stepVehicle, wheelContacts,
 } from '../src/vehiclePhysics.js';
@@ -20,7 +20,7 @@ async function loadModels() {
 
 // Test-only driver: no path correction or vehicle teleportation. It presses
 // binary pedals and left/right keys at 60 Hz, then runs the real 240 Hz physics
-// and real GLB asphalt queries. This is not an in-game AI opponent.
+// and the circuit's asphalt queries.
 function driveCircuit(circuit) {
   const config = createVehicleConfig();
   const metres = config.metresPerUnit;
@@ -49,6 +49,7 @@ function driveCircuit(circuit) {
   let offRoadFrames = 0;
   let minCoverage = 1;
   let cornerFrames = 0;
+  let minCornerSpeed = Infinity;
   let stalledFrames = 0;
   let topSpeed = 0;
   let frame;
@@ -101,6 +102,7 @@ function driveCircuit(circuit) {
     minCoverage = Math.min(minCoverage, state.roadCoverage);
     if (pointAt(progress).curvature > 0.001) {
       cornerFrames++;
+      minCornerSpeed = Math.min(minCornerSpeed, state.speedKmh);
       if (state.speedKmh < 15) stalledFrames++;
     }
     topSpeed = Math.max(topSpeed, state.speedKmh);
@@ -108,7 +110,7 @@ function driveCircuit(circuit) {
   }
   return { completed: progress >= count + 12, progress: progress / count,
     seconds: frame / 60, maxDeviation, offRoadFrames, minCoverage,
-    cornerFrames, stalledFrames, topSpeed };
+    cornerFrames, minCornerSpeed, stalledFrames, topSpeed };
 }
 
 test('binary controls can complete the actual circuit without bogging down or spinning off', async (t) => {
@@ -121,4 +123,30 @@ test('binary controls can complete the actual circuit without bogging down or sp
     assert.ok(result.offRoadFrames < 60, 'repeatedly slid off the road');
     assert.ok(result.topSpeed > 140, 'must test real racing speeds on the straight');
   }
+});
+
+test('Meadow Sweepers has continuous asphalt and carries speed through both bends', (t) => {
+  const circuit = buildSweeperCircuit(sweeperCircuit);
+  circuit.group.updateMatrixWorld(true);
+  const ray = new THREE.Raycaster(new THREE.Vector3(), new THREE.Vector3(0, -1, 0));
+  const halfWidth = sweeperCircuit.roadWidth / 2;
+
+  for (const { position, heading } of circuit.centerline) {
+    for (const offset of [-halfWidth + 0.01, 0, halfWidth - 0.01]) {
+      ray.ray.origin.set(
+        position.x + Math.sin(heading) * offset,
+        0.01,
+        position.z + Math.cos(heading) * offset,
+      );
+      assert.ok(ray.intersectObject(circuit.group, true).length > 0, 'missing visible asphalt');
+      assert.ok(circuit.isOnRoad(ray.ray.origin), 'missing tire contact near asphalt edge');
+    }
+  }
+
+  assert.equal(circuit.isOnRoad(new THREE.Vector3(0, 0, -halfWidth - 0.01)), false);
+  const result = driveCircuit(circuit);
+  t.diagnostic(JSON.stringify(result));
+  assert.ok(result.completed, 'did not finish a lap');
+  assert.equal(result.offRoadFrames, 0);
+  assert.ok(result.cornerFrames > 0 && result.minCornerSpeed > 150);
 });

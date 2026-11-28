@@ -1,241 +1,179 @@
-// Flat-ground vehicle dynamics. Metres, seconds, newtons; X forward, Y left.
-// Inspired by the handling concepts in AgentiLoop/F1/docs/PHYSICS.md.
-// Keyboard-friendly tire and stability assists; no tire wear or thermal model.
+// Flat circuit simulation in metres. Positive body Y and positive yaw are left.
+import { updateControls } from './driverInput.js';
+import { rearAxle } from './powertrain.js';
+
 export const FIXED_STEP = 1 / 240;
 export const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
-export const approach = (value, target, amount) =>
-  value + clamp(target - value, -amount, amount);
 
 export function createVehicleConfig(dimensions = { length: 0.32, width: 0.136 }) {
-  const metresPerUnit = 5.65 / dimensions.length;
   return {
-    metresPerUnit,
-    mass: 798,
-    yawInertia: 1250,
-    wheelbase: 3.6,
-    trackWidth: dimensions.width * metresPerUnit * 0.8,
-    tireHalfWidth: dimensions.width * metresPerUnit * 0.1,
-    cgHeight: 0.3,
-    frontWeight: 0.45,
-    frontAero: 0.44,
-    tireGrip: 1.65,
-    frontCorneringStiffness: 60000,
-    rearCorneringStiffness: 85000,
-    rearGrip: 1.15,
-    grassGrip: 0.35,
-    downforceCoefficient: 3,
-    dragCoefficient: 0.78,
-    rollingResistance: 0.009,
-    engineBrakingForce: 120,
-    grassRollingResistance: 0.025,
-    grassSpeedResistance: 0.004,
-    surfaceResponse: 0.08,
-    tractionUtilization: 0.9,
-    yawDamping: 0.25,
-    grassYawDamping: 1.4,
-    lowSpeedYawDamping: 3,
-    enginePower: 500000,
-    maxDriveForce: 12000,
-    maxBrakeForce: 24000,
-    brakeBias: 0.57,
-    steeringLock: 0.5,
-    steeringSpeed: 19,
-    steeringGripUse: 0.85,
-    relaxationLength: 0.45,
+    metresPerUnit: 5.65 / dimensions.length,
+    mass: 800, yawInertia: 1600, wheelbase: 3.6, trackWidth: 1.6,
+    tireHalfWidth: 0.16, radius: 0.33, wheelInertia: 1.6,
+    frontWeight: 0.46, cgHeight: 0.3, steeringLock: 0.38,
   };
 }
 
 export function createVehicleState(spawn = { x: 0, y: 0, heading: 0 }) {
   return {
-    ...spawn,
-    velocityX: 0, velocityY: 0, yawRate: 0,
-    speed: 0, speedKmh: 0, steering: 0, steerAngle: 0, steeringLimit: 0,
-    throttle: 0, brake: 0, gear: 1,
-    accelerationX: 0, accelerationY: 0,
-    roadCoverage: 1, onRoad: true, downforce: 0,
+    ...spawn, velocityX: 0, velocityY: 0, yawRate: 0, speed: 0, speedKmh: 0,
+    accelerationX: 0, accelerationY: 0, downforce: 0,
+    gear: 1, automatic: true, assists: true, shiftTime: 0, rpm: 4000, throttle: 0, brake: 0,
+    steering: 0, steeringLimit: 0, steerAngle: 0, frontAssist: 1, rearAssist: 1,
+    keyTravel: { throttle: 0, brake: 0, steering: 0 },
+    roadCoverage: 1, onRoad: true,
     wheels: Array.from({ length: 4 }, () => ({
-      slipAngle: 0, roadCoverage: 1, surfaceGrip: 1, load: 0,
-      utilization: 0, sliding: false, forceX: 0, forceY: 0,
+      omega: null, slipAngle: 0, load: 0, demand: 0, sliding: false, roadCoverage: 1,
     })),
   };
 }
 
 export function wheelContacts(config) {
-  const front = config.wheelbase * (1 - config.frontWeight);
-  const rear = -config.wheelbase * config.frontWeight;
-  const halfTrack = config.trackWidth / 2;
-  return [
-    { x: front, y: halfTrack, front: true },
-    { x: front, y: -halfTrack, front: true },
-    { x: rear, y: halfTrack, front: false },
-    { x: rear, y: -halfTrack, front: false },
-  ];
+  const frontX = config.wheelbase * (1 - config.frontWeight);
+  return [frontX, frontX - config.wheelbase].flatMap((x, axle) =>
+    [1, -1].map(side => ({ x, y: side * config.trackWidth / 2, front: axle === 0 })));
 }
 
-// A smooth force peak followed by a fall toward 75% sliding grip.
-export function tireEnvelope(demandX, demandY, capacity) {
-  const demand = Math.hypot(demandX, demandY);
-  if (capacity <= 0 || demand < 0.000001) return { x: 0, y: 0, sliding: false };
-  const q = demand / capacity;
-  const peak = Math.PI / 2;
-  const strength = q <= peak
-    ? Math.sin(q)
-    : 0.75 + 0.25 * Math.exp(-0.4 * (q - peak) ** 2);
-  const scale = strength * capacity / demand;
-  return { x: demandX * scale, y: demandY * scale, sliding: q > peak };
+export function tireEnvelope(x, y, capacity) {
+  const magnitude = Math.hypot(x, y);
+  if (capacity <= 0 || magnitude === 0) return { x: 0, y: 0, demand: 0, sliding: false };
+  const demand = magnitude / capacity;
+  const grip = demand < 2 ? demand * (1 - demand / 4)
+    : 0.85 + 0.15 * Math.exp(-((demand - 2) ** 2) / 9);
+  const gain = grip / demand;
+  return { x: x * gain, y: y * gain, demand, sliding: demand > 2 };
+}
+
+function axleAssist(previous, left, right, dt) {
+  const target = clamp((2.2 - Math.max(left.demand, right.demand)) / 0.6, 0, 1);
+  return Math.min(target, previous + dt / 0.3);
+}
+
+function applyPedals(state, command, speed) {
+  const forward = state.throttle;
+  const backward = state.brake;
+  const brakeOnly = command.serviceBrake ?? 0;
+  const stopped = speed < 0.2 && state.wheels.every(w => Math.abs(w.omega ?? 0) < 0.6);
+  if (stopped && !brakeOnly) {
+    const reverse = command.gear !== undefined ? command.gear < 0
+      : backward > 0.95 && !forward;
+    if (state.gear > 0 && reverse) state.gear = -1;
+    else if (state.gear < 0 && (command.gear > 0 || (forward > 0.95 && !backward))) state.gear = 1;
+  }
+  if (state.gear < 0 && command.gear === undefined) {
+    state.throttle = backward;
+    state.brake = forward;
+  }
+  state.brake = Math.max(state.brake, brakeOnly);
+  if (state.brake > 0) state.throttle = 0;
+  if (state.gear < 0) state.throttle *= clamp((6 - speed) / 1.5, 0, 1);
+}
+
+function verticalLoads(state, config) {
+  const weight = config.mass * 9.81;
+  const total = weight + state.downforce;
+  const pitch = config.mass * config.cgHeight * state.accelerationX / config.wheelbase;
+  const roll = config.mass * config.cgHeight * state.accelerationY / config.trackWidth;
+  const front = clamp(weight * config.frontWeight + 0.4 * state.downforce - pitch, 0, total);
+  const rear = total - front;
+  const leftFront = clamp(front / 2 - 0.58 * roll, 0, front);
+  const leftRear = clamp(rear / 2 - 0.42 * roll, 0, rear);
+  return [leftFront, front - leftFront, leftRear, rear - leftRear];
+}
+
+// Solve wheel rotation and longitudinal contact together. The brake can hold a
+// stationary wheel, and finite inertia lets the driven wheels spin under power.
+function rollingDemand(omega, speed, torque, brakeTorque, inverseMass, config, dt) {
+  const stiffness = 100000 / Math.max(1, Math.abs(speed));
+  const compliance = 1 / stiffness + dt * inverseMass;
+  const locked = -speed / compliance;
+  const hold = omega * config.wheelInertia / dt + torque - config.radius * locked;
+  if (Math.abs(hold) <= brakeTorque) return locked;
+  const predicted = omega + (torque - Math.sign(hold) * brakeTorque) * dt / config.wheelInertia;
+  return (predicted * config.radius - speed) /
+    (compliance + dt * config.radius ** 2 / config.wheelInertia);
 }
 
 export function stepVehicle(state, config, input, surface, dt = FIXED_STEP, contacts = wheelContacts(config)) {
-  const cos = Math.cos(state.heading);
-  const sin = Math.sin(state.heading);
-  const forwardSpeed = cos * state.velocityX + sin * state.velocityY;
-  const sideSpeed = -sin * state.velocityX + cos * state.velocityY;
-  const speed = Math.hypot(state.velocityX, state.velocityY);
+  const cos = Math.cos(state.heading), sin = Math.sin(state.heading);
+  const u = cos * state.velocityX + sin * state.velocityY;
+  const v = cos * state.velocityY - sin * state.velocityX;
+  const speed = Math.hypot(u, v);
+  updateControls(state, input, dt);
+  applyPedals(state, input, speed);
+  state.steeringLimit = config.steeringLock / (1 + (Math.max(0, speed - 15) / 16.5) ** 2);
+  state.steerAngle += clamp(state.steering * state.steeringLimit - state.steerAngle, -1.2 * dt, 1.2 * dt);
+  const wheels = state.wheels;
+  if (input.toggleAssists) state.assists = !state.assists;
+  if (input.automatic) state.automatic = true;
+  state.frontAssist = state.assists ? axleAssist(state.frontAssist, wheels[0], wheels[1], dt) : 1;
+  state.rearAssist = state.assists ? axleAssist(state.rearAssist, wheels[2], wheels[3], dt) : 1;
+  for (const [index, contact] of contacts.entries()) {
+    wheels[index].omega ??= (u - state.yawRate * contact.y) / config.radius;
+  }
+  const axle = rearAxle(state, config, u, dt, input.shift);
+  state.downforce = 3.0625 * speed ** 2;
+  const loads = verticalLoads(state, config);
+  let fx = 0, fy = 0, moment = 0, road = 0;
+  for (const [i, contact] of contacts.entries()) {
+    const wheel = wheels[i];
+    const { x, y, front } = contact;
+    const angle = front ? state.steerAngle : 0;
+    const ca = Math.cos(angle), sa = Math.sin(angle);
+    const contactU = u - state.yawRate * y, contactV = v + state.yawRate * x;
+    const along = contactU * ca + contactV * sa;
+    const across = contactV * ca - contactU * sa;
+    const worldX = state.x + cos * x - sin * y;
+    const worldY = state.y + sin * x + cos * y;
+    const treadX = -Math.sin(state.heading + angle) * config.tireHalfWidth;
+    const treadY = Math.cos(state.heading + angle) * config.tireHalfWidth;
+    wheel.roadCoverage = (surface(worldX, worldY) + surface(worldX + treadX, worldY + treadY)
+      + surface(worldX - treadX, worldY - treadY)) / 3;
+    road += wheel.roadCoverage;
+    wheel.load = loads[i];
+    const staticLoad = config.mass * 9.81 * (front ? config.frontWeight : 1 - config.frontWeight) / 2;
+    const grip = 1.92 * (0.35 + 0.65 * wheel.roadCoverage);
+    const capacity = grip * wheel.load * (Math.max(1, wheel.load) / (config.mass * 9.81 / 4)) ** -0.08;
+    const cornerStiffness = (front ? 85000 : 115000) * (wheel.load / staticLoad) ** 0.8;
+    const slip = Math.atan2(across, Math.max(3, Math.abs(along)));
+    wheel.slipAngle += (slip - wheel.slipAngle) * -Math.expm1(-dt * Math.max(5, Math.hypot(along, across)) / 0.45);
 
-  state.gear = input.gear ?? 1;
-  state.throttle = approach(state.throttle, input.throttle, dt / (input.throttle > state.throttle ? 0.17 : 0.1));
-  state.brake = approach(state.brake, input.brake, dt / (input.brake > state.brake ? 0.17 : 0.1));
-  const returning = input.steering === 0 || input.steering * state.steering < 0;
-  state.steering = approach(state.steering, input.steering, dt * (returning ? 5 : 3));
-  const weight = config.mass * 9.81;
-  state.downforce = config.downforceCoefficient * speed * speed;
-  const totalLoad = weight + state.downforce;
-  // Do not ask a keyboard-driven front axle for a huge slip angle on grass.
-  // This is steering assistance, not a speed clamp: too-fast entries run wide.
-  const surfaceGrip = state.wheels.reduce((sum, wheel) => sum + wheel.surfaceGrip, 0) / 4;
-  const corneringAcceleration = config.tireGrip * surfaceGrip * totalLoad /
-    config.mass * config.steeringGripUse;
-  const geometricLock = Math.atan(config.wheelbase * corneringAcceleration /
-    Math.max(speed * speed, 1));
-  const speedLock = config.steeringLock / (1 + (speed / config.steeringSpeed) ** 2);
-  state.steeringLimit = Math.min(speedLock, geometricLock);
-  state.steerAngle = state.steering * state.steeringLimit;
-
-  const transferX = clamp(config.mass * state.accelerationX * config.cgHeight / config.wheelbase, -weight * 0.3, weight * 0.3);
-  const transferY = clamp(config.mass * state.accelerationY * config.cgHeight / config.trackWidth, -weight * 0.4, weight * 0.4);
-  const frontLoad = weight * config.frontWeight + state.downforce * config.frontAero - transferX;
-  const rearLoad = totalLoad - frontLoad;
-  const loads = [
-    frontLoad / 2 - transferY * config.frontWeight,
-    frontLoad / 2 + transferY * config.frontWeight,
-    rearLoad / 2 - transferY * (1 - config.frontWeight),
-    rearLoad / 2 + transferY * (1 - config.frontWeight),
-  ].map((load) => Math.max(0, load));
-  const loadScale = totalLoad / loads.reduce((sum, load) => sum + load, 0);
-  const driveForce = Math.min(config.maxDriveForce, config.enginePower / Math.max(Math.abs(forwardSpeed), 12)) * state.throttle;
-
-  let forceX = 0;
-  let forceY = 0;
-  let torque = 0;
-  let coverage = 0;
-
-  for (let index = 0; index < contacts.length; index++) {
-    const contact = contacts[index];
-    const wheel = state.wheels[index];
-    // Inner and outer front tires follow different radii. Giving both the same
-    // angle makes them fight each other and scrubs speed in slow, tight turns.
-    const tangent = Math.tan(state.steerAngle);
-    const steer = contact.front
-      ? Math.atan(tangent / (1 - contact.y * tangent / config.wheelbase))
-      : 0;
-    const cs = Math.cos(steer);
-    const sn = Math.sin(steer);
-    const contactX = forwardSpeed - state.yawRate * contact.y;
-    const contactY = sideSpeed + state.yawRate * contact.x;
-    const u = cs * contactX + sn * contactY;
-    const v = -sn * contactX + cs * contactY;
-    let road = 0;
-
-    // Sample across each tire; a half tire on grass loses only that share.
-    for (const tread of [-1, 0, 1]) {
-      const localX = contact.x - sn * tread * config.tireHalfWidth;
-      const localY = contact.y + cs * tread * config.tireHalfWidth;
-      road += clamp(surface(
-        state.x + cos * localX - sin * localY,
-        state.y + sin * localX + cos * localY,
-      ), 0, 1);
-    }
-    wheel.roadCoverage = road / 3;
-    coverage += wheel.roadCoverage;
-    const offRoad = 1 - wheel.roadCoverage;
-    const load = loads[index] * loadScale;
-    wheel.load = load;
-    const grip = 1 - offRoad * (1 - config.grassGrip);
-    // A short transition avoids sudden force jumps as one tire crosses an edge.
-    wheel.surfaceGrip += (grip - wheel.surfaceGrip) * (1 - Math.exp(-dt / config.surfaceResponse));
-    const loadSensitivity = (Math.max(load, 1) / (weight / 4)) ** -0.08;
-    const capacity = config.tireGrip * wheel.surfaceGrip * load * loadSensitivity *
-      (contact.front ? 1 : config.rearGrip);
-
-    const kinematicSlip = Math.atan2(v, Math.max(Math.abs(u), 3));
-    const follow = 1 - Math.exp(-Math.max(Math.hypot(u, v), 5) * dt / config.relaxationLength);
-    wheel.slipAngle += (kinematicSlip - wheel.slipAngle) * follow;
-    // A mild understeer balance keeps the rear settled during throttle lifts.
-    const stiffness = (contact.front ? config.frontCorneringStiffness : config.rearCorneringStiffness) * (Math.max(load, 1) / (weight / 4)) ** 0.8;
-    let lateralDemand = -stiffness * wheel.slipAngle;
-    if (lateralDemand * v > 0) lateralDemand = 0;
-
-    // Bound low-speed impulses so tire forces cannot generate resting jitter.
-    const inverseResponse = 4 / config.mass +
-      4 * (contact.x ** 2 + contact.y ** 2) / config.yawInertia;
-    const lateralStop = Math.abs(v) / (inverseResponse * dt);
-    lateralDemand = clamp(lateralDemand, -lateralStop, lateralStop);
-
-    const brakeShare = (contact.front ? config.brakeBias : 1 - config.brakeBias) / 2;
-    const brakeDemand = state.brake * config.maxBrakeForce * brakeShare;
-    const rolling = load * (config.rollingResistance + offRoad *
-      (config.grassRollingResistance + config.grassSpeedResistance * Math.abs(u)));
-    const engineBraking = contact.front ? 0 : (1 - state.throttle) * config.engineBrakingForce / 2;
-    const resistance = Math.min(brakeDemand + rolling + engineBraking, Math.abs(u) / (inverseResponse * dt));
-    // Traction assistance reserves lateral grip before adding rear-wheel power.
-    // Without wheel angular dynamics, unlimited drive demand in the force
-    // envelope can otherwise starve the rear axle and sustain a yaw oscillation.
-    const lateralForce = tireEnvelope(0, lateralDemand, capacity).y;
-    const availableDrive = config.tractionUtilization * Math.sqrt(
-      Math.max(0, capacity * capacity - lateralForce * lateralForce),
-    );
-    const drive = contact.front ? 0 : Math.min(driveForce / 2, availableDrive) * state.gear;
-    const tire = tireEnvelope(drive - Math.sign(u) * resistance, lateralDemand, capacity);
-    const fx = cs * tire.x - sn * tire.y;
-    const fy = sn * tire.x + cs * tire.y;
-    forceX += fx;
-    forceY += fy;
-    torque += contact.x * fy - contact.y * fx;
-    wheel.forceX = tire.x;
-    wheel.forceY = tire.y;
-    wheel.utilization = capacity > 0 ? Math.hypot(tire.x, tire.y) / capacity : 0;
+    const inverseMass = 4 / config.mass + 4 * (x * x + y * y) / config.yawInertia;
+    const torque = front ? 0 : (i === 2 ? axle.left : axle.right);
+    const bias = front ? 0.59 * state.frontAssist : 0.41 * state.rearAssist;
+    const brakeTorque = config.radius * (17000 * bias * state.brake + 0.015 * wheel.load)
+      + (front ? 0 : axle.overrun * state.rearAssist);
+    const driveForce = rollingDemand(wheel.omega, along, torque, brakeTorque, inverseMass, config, dt);
+    const tire = tireEnvelope(driveForce, -cornerStiffness * wheel.slipAngle, capacity);
+    const sideLimit = Math.abs(across) / (dt * inverseMass);
+    const sideForce = tire.y * across > 0 ? 0 : clamp(tire.y, -sideLimit, sideLimit);
+    wheel.demand = tire.demand;
     wheel.sliding = tire.sliding;
+    const freeOmega = wheel.omega + (torque - config.radius * tire.x) * dt / config.wheelInertia;
+    wheel.omega = Math.sign(freeOmega) * Math.max(0, Math.abs(freeOmega) - brakeTorque * dt / config.wheelInertia);
+    const loose = (1 - wheel.roadCoverage) * wheel.load * 0.11 / Math.max(1, Math.hypot(contactU, contactV));
+    const bodyX = ca * tire.x - sa * sideForce - loose * contactU;
+    const bodyY = sa * tire.x + ca * sideForce - loose * contactV;
+    fx += bodyX;
+    fy += bodyY;
+    moment += x * bodyY - y * bodyX;
   }
-
-  const worldForceX = cos * forceX - sin * forceY;
-  const worldForceY = sin * forceX + cos * forceY;
-  state.velocityX += worldForceX / config.mass * dt;
-  state.velocityY += worldForceY / config.mass * dt;
-  // Dissipative aerodynamic drag never reverses the velocity.
-  const drag = 1 / (1 + config.dragCoefficient * speed / config.mass * dt);
-  state.velocityX *= drag;
-  state.velocityY *= drag;
-  state.yawRate += torque / config.yawInertia * dt;
-  // Dissipate rotation on loose ground and near rest. Never replace the heading
-  // with a target: slides retain momentum, but released steering can settle.
-  const looseGround = 1 - coverage / 4;
-  const yawDamping = config.yawDamping + config.grassYawDamping * looseGround +
-    config.lowSpeedYawDamping * (1 - Math.min(speed / 6, 1));
-  state.yawRate *= Math.exp(-yawDamping * dt);
-
-  if (speed < 0.15 && state.throttle === 0 && Math.abs(state.yawRate) < 0.05) {
-    state.velocityX = 0;
-    state.velocityY = 0;
-    state.yawRate = 0;
+  const drag = 1 / (1 + 0.765625 * speed * dt / config.mass);
+  state.velocityX = drag * (state.velocityX + dt * (cos * fx - sin * fy) / config.mass);
+  state.velocityY = drag * (state.velocityY + dt * (sin * fx + cos * fy) / config.mass);
+  state.yawRate += moment * dt / config.yawInertia;
+  if (speed < 0.06 && !state.throttle && Math.abs(state.yawRate) < 0.03) {
+    state.velocityX = state.velocityY = state.yawRate = 0;
+    for (const wheel of wheels) wheel.omega = 0;
   }
-  state.heading += state.yawRate * dt;
   state.x += state.velocityX * dt;
   state.y += state.velocityY * dt;
-  const accelerationFollow = 1 - Math.exp(-dt / 0.1);
-  state.accelerationX += (forceX / config.mass - state.accelerationX) * accelerationFollow;
-  state.accelerationY += (forceY / config.mass - state.accelerationY) * accelerationFollow;
-  state.speed = Math.cos(state.heading) * state.velocityX + Math.sin(state.heading) * state.velocityY;
+  state.heading += state.yawRate * dt;
+  const follow = -Math.expm1(-dt / 0.05);
+  state.accelerationX += follow * (fx / config.mass - state.accelerationX);
+  state.accelerationY += follow * (fy / config.mass - state.accelerationY);
+  state.speed = state.velocityX * Math.cos(state.heading) + state.velocityY * Math.sin(state.heading);
   state.speedKmh = Math.hypot(state.velocityX, state.velocityY) * 3.6;
-  state.roadCoverage = coverage / 4;
+  state.roadCoverage = road / 4;
   state.onRoad = state.roadCoverage > 0.999;
 }

@@ -259,3 +259,83 @@ export function buildCircuit(models, definition) {
     },
   };
 }
+
+export function buildSweeperCircuit({ name, straightLength, radius, roadWidth }) {
+  const group = new THREE.Group();
+  group.name = name;
+
+  const halfStraight = straightLength / 2;
+  const halfWidth = roadWidth / 2;
+  const centerline = [];
+  const vertices = [];
+  const indices = [];
+
+  function addSample(x, z, angle, curvature) {
+    centerline.push({
+      position: new THREE.Vector3(x, 0, z),
+      heading: -angle,
+      curvature,
+    });
+
+    const normalX = -Math.sin(angle) * halfWidth;
+    const normalZ = Math.cos(angle) * halfWidth;
+    vertices.push(
+      x - normalX, 0, z - normalZ,
+      x + normalX, 0, z + normalZ,
+    );
+  }
+
+  const straightSteps = Math.ceil(straightLength / 0.25);
+  const turnSteps = Math.ceil(Math.PI * radius / 0.25);
+
+  // Build one straight and one semicircle on each side of the loop.
+  for (let end = 0; end < 2; end++) {
+    const direction = end === 0 ? 1 : -1;
+
+    for (let i = 0; i < straightSteps; i++) {
+      const x = direction * (-halfStraight + i * straightLength / straightSteps);
+      addSample(x, end * 2 * radius, end * Math.PI, 0);
+    }
+
+    for (let i = 0; i < turnSteps; i++) {
+      const angle = (end + i / turnSteps) * Math.PI;
+      const x = direction * halfStraight + radius * Math.sin(angle);
+      const z = radius * (1 - Math.cos(angle));
+      addSample(x, z, angle, -1 / radius);
+    }
+  }
+
+  // Join each pair of road edges to the next, wrapping around at the end.
+  const count = centerline.length;
+  for (let i = 0; i < count; i++) {
+    const a = i * 2;
+    const b = ((i + 1) % count) * 2;
+    indices.push(a, a + 1, b, a + 1, b + 1, b);
+  }
+
+  // Start the driving route halfway down the first straight.
+  centerline.push(...centerline.splice(0, Math.floor(straightSteps / 2)));
+  centerline.push(centerline[0]);
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(vertices, 3));
+  geometry.setIndex(indices);
+  geometry.computeVertexNormals();
+
+  group.add(new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+    color: 0x40434a,
+    roughness: 1,
+  })));
+
+  function isOnRoad({ x, z }) {
+    const closestX = THREE.MathUtils.clamp(x, -halfStraight, halfStraight);
+    const distance = Math.hypot(x - closestX, z - radius);
+    return Math.abs(distance - radius) <= halfWidth;
+  }
+
+  const bounds = new THREE.Box3().setFromObject(group);
+  addScenery(group, bounds, isOnRoad);
+
+  const { x, z } = centerline[0].position;
+  return { group, bounds, centerline, isOnRoad, spawn: { x, z, heading: 0 } };
+}

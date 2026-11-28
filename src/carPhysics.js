@@ -45,10 +45,17 @@ export function createCarController(
   reset();
 
   function update(dt) {
-    accumulator += clamp(dt, 0, 0.05);
+    accumulator += clamp(dt, 0, 0.25);
+    if (accumulator + 1e-10 < FIXED_STEP) return;
+    const controls = input.read();
+    if (controls.reset) {
+      reset();
+      return;
+    }
     while (accumulator + 1e-10 >= FIXED_STEP) {
-      const controls = input.read(state);
       stepVehicle(state, config, controls, surface, FIXED_STEP, contacts);
+      controls.shift = 0;
+      controls.toggleAssists = false;
       accumulator -= FIXED_STEP;
     }
     syncCar();

@@ -42,7 +42,7 @@ function createDriver(surface = () => true, spawn = { x: 0, z: 0, heading: 0 }) 
 
 test('keyboard pedal and steering ramps match the intended input timing', () => {
   const state = simulate({ seconds: 0.1, input: { ...neutral, throttle: 1, steering: 1 } });
-  assert.ok(Math.abs(state.throttle - 0.1 / 0.17) < 0.001);
+  assert.ok(Math.abs(state.throttle - 0.6) < 0.001);
   assert.ok(Math.abs(state.steering - 0.3) < 0.001);
   const config = createVehicleConfig();
   for (let tick = 0; tick < 24; tick++) stepVehicle(state, config, neutral, () => 1);
@@ -73,11 +73,11 @@ test('car momentum and yaw develop through forces instead of following the nose 
 
 test('combined tire demand shares grip and excessive slip falls below peak', () => {
   const capacity = 3000;
-  const peak = tireEnvelope(0, capacity * Math.PI / 2, capacity);
-  const slide = tireEnvelope(0, capacity * 6, capacity);
-  const combined = tireEnvelope(capacity * 2, capacity * Math.PI / 2, capacity);
+  const peak = tireEnvelope(0, capacity * 2, capacity);
+  const slide = tireEnvelope(0, capacity * 12, capacity);
+  const combined = tireEnvelope(capacity * 2, capacity * 2, capacity);
   assert.ok(Math.abs(peak.y - capacity) < 0.001);
-  assert.ok(slide.y < peak.y * 0.8 && slide.y >= capacity * 0.75);
+  assert.ok(Math.abs(slide.y / capacity - 0.85) < 0.001);
   assert.ok(combined.y < peak.y);
   assert.ok(slide.sliding);
 });
@@ -170,7 +170,7 @@ test('coasting dissipates energy, braking stops and reverse/reset still work', (
   driver.dispose();
 });
 
-test('fixed stepping produces matching handling at 30 and 144 FPS; blur releases inputs', () => {
+test('fixed stepping produces matching handling at 10, 30 and 144 FPS; blur releases inputs', () => {
   function drive(fps) {
     const driver = createDriver();
     driver.key('KeyW'); driver.run(2, fps);
@@ -179,6 +179,7 @@ test('fixed stepping produces matching handling at 30 and 144 FPS; blur releases
     return driver;
   }
   const low = drive(30), high = drive(144);
+  assert.ok(drive(10).car.position.distanceTo(high.car.position) < 0.00001);
   assert.ok(low.car.position.distanceTo(high.car.position) < 0.00001);
   assert.ok(Math.abs(low.state.heading - high.state.heading) < 0.00001);
   high.event('blur'); high.run(0.5);
@@ -227,17 +228,82 @@ test('standard gamepad gives analog pedals, progressive steering and a deadzone'
   try {
     const driver = createDriver();
     driver.run(0.5);
-    assert.ok(Math.abs(driver.state.throttle - 0.4) < 0.001);
+    assert.ok(Math.abs(driver.state.throttle - (0.4 - 0.08) / 0.92) < 0.001);
     assert.equal(driver.state.steering, 0);
     pad.axes[0] = -0.55;
     driver.run(0.5);
     assert.ok(driver.state.steering > 0.3 && driver.state.steering < 0.4);
     pad.buttons[6].value = 0.6;
     driver.run(0.5);
-    assert.ok(Math.abs(driver.state.brake - 0.6) < 0.001);
+    assert.ok(Math.abs(driver.state.brake - (0.6 - 0.08) / 0.92) < 0.001);
     assert.equal(driver.state.throttle, 0);
+    pad.buttons[7].value = 0;
+    pad.buttons[6].value = 1;
+    driver.run(3);
+    assert.equal(driver.state.gear, 1, 'LT holds the car at rest');
+    pad.buttons[6].value = 0;
+    pad.axes[3] = 1;
+    driver.run(1);
+    assert.equal(driver.state.gear, -1);
+    assert.ok(driver.state.speed < -1);
   } finally {
     if (original) Object.defineProperty(globalThis, 'navigator', original);
     else delete globalThis.navigator;
   }
+});
+
+// Flat asphalt, default assists, same 240 Hz input sequence in AgentiLoop/F1
+// at 57a1f20. The tolerances allow for our fixed tire condition and aero map.
+test('launch, gear changes, high-speed steering and braking follow the reference trace', () => {
+  const driver = createDriver();
+  driver.key('KeyW');
+  driver.run(3);
+  assert.ok(Math.abs(driver.state.speedKmh - 128) < 4);
+  assert.equal(driver.state.gear, 2);
+  driver.run(3);
+  assert.ok(Math.abs(driver.state.speedKmh - 237) < 4);
+  assert.equal(driver.state.gear, 6);
+  driver.key('KeyW', false);
+  driver.key('KeyA');
+  driver.run(0.2);
+  assert.ok(Math.abs(driver.state.heading - 0.02404) < 0.002);
+  driver.key('KeyA', false);
+  driver.run(0.8);
+  assert.ok(Math.abs(driver.state.heading - 0.05049) < 0.004);
+  driver.key('KeyS');
+  driver.run(1);
+  assert.ok(Math.abs(driver.state.speedKmh - 108) < 4);
+  driver.run(1);
+  assert.ok(Math.abs(driver.state.speedKmh - 29) < 4);
+  driver.run(2);
+  assert.ok(driver.state.speed < -1, 'held S transitions into reverse after stopping');
+});
+
+test('hairpin lock and a brief fast correction match the reference on flat asphalt', () => {
+  const config = createVehicleConfig();
+  // Each run begins on rolling tires. Measure heading one second after key-down.
+  for (const [entrySpeed, heldTicks, heading] of [[12, 240, 0.92458], [55, 24, 0.01678]]) {
+    const state = createVehicleState();
+    state.velocityX = entrySpeed;
+    for (let tick = 0; tick < 240; tick++) {
+      stepVehicle(state, config, { ...neutral, steering: Number(tick < heldTicks) }, () => 1);
+    }
+    assert.ok(Math.abs(state.heading - heading) < heading * 0.05);
+  }
+});
+
+test('shift and assist commands act once even across multiple physics ticks per frame', () => {
+  const driver = createDriver();
+  driver.key('KeyX');
+  driver.key('KeyI');
+  driver.run(0.5, 30);
+  assert.equal(driver.state.gear, 2);
+  assert.equal(driver.state.automatic, false);
+  assert.equal(driver.state.assists, false);
+  driver.key('KeyZ');
+  driver.run(0.5, 30);
+  assert.equal(driver.state.gear, 1);
+  driver.key('KeyG');
+  driver.run(0.5, 30);
+  assert.equal(driver.state.automatic, true);
 });
